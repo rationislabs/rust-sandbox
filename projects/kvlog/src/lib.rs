@@ -3,6 +3,8 @@
 // The library only serves this crate's binary: no `#[must_use]` / `# Errors` boilerplate.
 #![allow(clippy::must_use_candidate, clippy::missing_errors_doc)]
 
+#[doc(hidden)]
+pub mod bench;
 pub mod record;
 pub mod server;
 pub mod store;

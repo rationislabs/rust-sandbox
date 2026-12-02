@@ -244,3 +244,34 @@ fn client_gone_mid_write_does_not_stop_server() {
     assert_eq!(c.send("SET z 1"), "OK");
     assert_eq!(c.send("GET z"), "VALUE 1");
 }
+
+#[test]
+fn bench_prints_table() {
+    let out = kvlog(
+        &tmp("bench"),
+        &["bench", "--seconds", "0.3", "--repeats", "1"],
+        None,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[0],
+        "| clients | writes/s, off | writes/s, on | mean batch, on | on ÷ off |"
+    );
+    assert!(lines[1].starts_with("|---"));
+    assert_eq!(lines.len(), 8, "{stdout}");
+    for (row, clients) in lines[2..].iter().zip([1, 2, 4, 8, 16, 32]) {
+        let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+        assert_eq!(cells[0], clients.to_string(), "{row}");
+        assert!(cells[1].parse::<f64>().unwrap() > 0.0, "{row}");
+        assert!(cells[2].parse::<f64>().unwrap() > 0.0, "{row}");
+        assert!(cells[3].parse::<f64>().unwrap() >= 1.0, "{row}");
+    }
+}

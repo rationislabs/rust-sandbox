@@ -55,6 +55,16 @@ enum Cmd {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         compact_every: Option<u64>,
     },
+    /// Print writes/s for 1 to 32 clients with group commit off and on, as a Markdown table
+    #[command(hide = true)]
+    Bench {
+        /// Length of each timed run
+        #[arg(long, default_value_t = 3.0)]
+        seconds: f64,
+        /// Timed runs per cell; the table shows the median
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..))]
+        repeats: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -79,6 +89,14 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    // the bench makes its own folders: it must not lock the default store
+    if let Cmd::Bench { seconds, repeats } = cli.command {
+        print!(
+            "{}",
+            kvlog::bench::run(&std::env::current_exe()?, seconds, repeats)?
+        );
+        return Ok(());
+    }
     let dir = resolve_dir(
         cli.dir,
         std::env::var_os("KVLOG_DIR"),
@@ -134,6 +152,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             server::serve(store, &listener, batch_limit);
             Ok(())
         }
+        Cmd::Bench { .. } => unreachable!("handled before the store is opened"),
         Cmd::Stress {
             start,
             count,

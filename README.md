@@ -10,7 +10,7 @@ file, the target folder and the lint settings (`unsafe_code` forbidden, clippy p
 | [finance](projects/finance/) | Terminal finance tracker: budgets vs actual, categories, trend (ratatui) |
 | [logline](projects/logline/) | Logs from several sources into one HTML timeline: collapsed repeats, incident bands |
 | [vaultcheck](projects/vaultcheck/) | Checks an Obsidian vault: broken links, orphans, folders without a repo, dangling symlinks |
-| [kvlog](projects/kvlog/) | Key-value store on a checksummed write-ahead log, with a SIGKILL crash test |
+| [kvlog](projects/kvlog/) | Key-value store on a checksummed write-ahead log, with a SIGKILL crash test and a TCP server with group commit (13× the writes at 32 clients) |
 
 ```sh
 cargo run -p hello -- Rust   # Hello, Rust!
