@@ -1,10 +1,11 @@
 //! `kvlog`: set, get, rm, list and compact on a crash-safe key-value store.
 
 use clap::{Parser, Subcommand};
-use kvlog::{Store, stress_value};
+use kvlog::{Store, server, stress_value};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -35,6 +36,15 @@ enum Cmd {
     },
     /// Fold the log into a new snapshot
     Compact,
+    /// Serve the store over TCP on localhost, one command per line (SET, GET, DEL)
+    Serve {
+        /// Port on 127.0.0.1; 0 picks a free one
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// Sync every write on its own instead of in groups (for comparison)
+        #[arg(long)]
+        no_group_commit: bool,
+    },
     /// Set key{i} for i in start..start+count, printing `ack {i}` after each fsync
     #[command(hide = true)]
     Stress {
@@ -110,6 +120,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Cmd::Compact => {
             store.compact()?;
+            Ok(())
+        }
+        Cmd::Serve {
+            port,
+            no_group_commit,
+        } => {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let listener = TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
+            writeln!(out, "listening on {}", listener.local_addr()?)?;
+            out.flush()?;
+            let batch_limit = if no_group_commit { 1 } else { usize::MAX };
+            server::serve(store, &listener, batch_limit);
             Ok(())
         }
         Cmd::Stress {

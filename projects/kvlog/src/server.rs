@@ -1,6 +1,12 @@
 //! `kvlog serve`: one command per line over TCP; writes reach disk in groups (group commit).
 
-use crate::record::{MAX_KEY, MAX_VALUE};
+use crate::record::{MAX_KEY, MAX_VALUE, Op};
+use crate::store::{Store, check};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 
 /// The longest legal line: `SET `, the largest key, a space, the largest value, `\r\n`.
 pub const LINE_MAX: usize = 4 + MAX_KEY + 1 + MAX_VALUE + 2;
@@ -40,6 +46,123 @@ pub fn parse(line: &[u8]) -> Result<Cmd<'_>, &'static str> {
         },
         b"SYNCS" if rest.is_none() => Ok(Cmd::Syncs),
         _ => Err("unknown command; use SET, GET or DEL"),
+    }
+}
+
+enum Change {
+    Set(Vec<u8>, Vec<u8>),
+    Del(Vec<u8>),
+}
+
+/// A write waiting for the commit thread, and where to send its result.
+struct Pending {
+    change: Change,
+    reply: Sender<Result<bool, String>>,
+}
+
+/// Serves until the process is killed. One thread per connection; `GET` reads under the store
+/// lock, `SET` and `DEL` go to one commit thread that writes up to `batch_limit` waiting changes
+/// with one sync before it answers any of them.
+// ponytail: a GET waits behind the sync the commit thread holds the lock for; split the map
+// from the log behind its own lock if read latency under writes ever matters.
+pub fn serve(store: Store, listener: &TcpListener, batch_limit: usize) {
+    let store = Arc::new(Mutex::new(store));
+    let (tx, rx) = mpsc::channel();
+    let committer = Arc::clone(&store);
+    thread::spawn(move || commit(&committer, &rx, batch_limit));
+    for conn in listener.incoming().flatten() {
+        let (store, tx) = (Arc::clone(&store), tx.clone());
+        thread::spawn(move || {
+            // a dropped connection ends its thread; nothing to report
+            let _ = client(conn, &store, &tx);
+        });
+    }
+}
+
+fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn commit(store: &Mutex<Store>, rx: &Receiver<Pending>, batch_limit: usize) {
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while batch.len() < batch_limit {
+            match rx.try_recv() {
+                Ok(p) => batch.push(p),
+                Err(_) => break,
+            }
+        }
+        let ops: Vec<Op<'_>> = batch
+            .iter()
+            .map(|p| match &p.change {
+                Change::Set(k, v) => Op::Set(k, v),
+                Change::Del(k) => Op::Remove(k),
+            })
+            .collect();
+        let result = lock(store).apply(&ops);
+        for (i, p) in batch.iter().enumerate() {
+            // a client that has gone away no longer needs its answer
+            let _ = p.reply.send(match &result {
+                Ok(done) => Ok(done[i]),
+                Err(e) => Err(e.to_string()),
+            });
+        }
+    }
+}
+
+fn client(conn: TcpStream, store: &Mutex<Store>, tx: &Sender<Pending>) -> io::Result<()> {
+    let mut out = conn.try_clone()?;
+    let mut input = BufReader::new(conn);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut input)
+            .take(LINE_MAX as u64 + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        } else if line.len() > LINE_MAX {
+            return out.write_all(b"ERR line too long\n");
+        }
+        out.write_all(&answer(&line, store, tx))?;
+    }
+}
+
+fn answer(line: &[u8], store: &Mutex<Store>, tx: &Sender<Pending>) -> Vec<u8> {
+    let change = match parse(line) {
+        Err(e) => return format!("ERR {e}\n").into_bytes(),
+        Ok(Cmd::Get(k)) => {
+            return match lock(store).get(k) {
+                None => b"NOT_FOUND\n".to_vec(),
+                Some(v) if v.contains(&b'\n') => b"ERR value contains a newline\n".to_vec(),
+                Some(v) => [b"VALUE ", v, b"\n"].concat(),
+            };
+        }
+        Ok(Cmd::Syncs) => return format!("SYNCS {}\n", lock(store).syncs()).into_bytes(),
+        Ok(Cmd::Set(k, v)) => {
+            // checked here so one oversized write never fails other clients' batch
+            if let Err(e) = check(k, v) {
+                return format!("ERR {e}\n").into_bytes();
+            }
+            Change::Set(k.to_vec(), v.to_vec())
+        }
+        Ok(Cmd::Del(k)) => Change::Del(k.to_vec()),
+    };
+    let (reply, result) = mpsc::channel();
+    if tx.send(Pending { change, reply }).is_err() {
+        return b"ERR the commit thread has stopped\n".to_vec();
+    }
+    match result.recv() {
+        Ok(Ok(true)) => b"OK\n".to_vec(),
+        Ok(Ok(false)) => b"NOT_FOUND\n".to_vec(),
+        Ok(Err(e)) => format!("ERR {e}\n").into_bytes(),
+        Err(_) => b"ERR the commit thread has stopped\n".to_vec(),
     }
 }
 

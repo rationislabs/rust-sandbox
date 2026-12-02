@@ -99,7 +99,7 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     }
 }
 
-fn check(key: &[u8], value: &[u8]) -> Result<(), Error> {
+pub(crate) fn check(key: &[u8], value: &[u8]) -> Result<(), Error> {
     if key.len() > MAX_KEY {
         return Err(Error::TooLarge {
             what: "key",
