@@ -196,9 +196,7 @@ fn dangling(entries: &[Entry], opts: &Options, report: &mut Report) {
         }
         let link = opts.vault.join(&entry.path);
         if fs::metadata(&link).is_err() {
-            let to = fs::read_link(&link)
-                .map(|t| t.display().to_string())
-                .unwrap_or_default();
+            let to = fs::read_link(&link).map_or_default(|t| t.display().to_string());
             report
                 .dangling
                 .push(finding(&entry.path, None, format!("-> {to}")));
