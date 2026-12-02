@@ -11,14 +11,30 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_CLIENTS: usize = 16;
 
-fn tmp(name: &str) -> PathBuf {
+/// A temporary folder, removed when dropped (declare it before the server that uses it).
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Dir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+fn tmp(name: &str) -> Dir {
     let dir = std::env::temp_dir().join(format!("kvlog-serve-crash-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    dir
+    Dir(dir)
 }
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -68,17 +84,25 @@ fn key(client: usize, i: u64) -> Vec<u8> {
     format!("c{client}-{i}").into_bytes()
 }
 
-/// Sets `c<client>-<i>` for i = start, start+1, ... until the connection fails. Returns the
-/// acknowledged `i`s and the first `i` never sent, so a later round never reuses an index that
-/// may be in flight.
-fn writer(addr: SocketAddr, client: usize, start: u64, acks: &AtomicU64) -> (Vec<u64>, u64) {
+/// Sets `c<client>-<i>` for i = start, start+1, ... until the connection fails or `max` writes
+/// were sent. Returns the acknowledged `i`s and the first `i` never sent, so a later round never
+/// reuses an index that may be in flight.
+fn writer(
+    addr: SocketAddr,
+    client: usize,
+    start: u64,
+    max: u64,
+    acks: &AtomicU64,
+) -> (Vec<u64>, u64) {
     let mut acked = Vec::new();
     let Ok(mut out) = TcpStream::connect(addr) else {
         return (acked, start);
     };
+    // a server that stops answering fails the test instead of hanging it
+    out.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut input = BufReader::new(out.try_clone().unwrap());
     let mut reply = Vec::new();
-    for i in start.. {
+    for i in start..start + max {
         let line = [&b"SET "[..], &key(client, i), b" ", &stress_value(i), b"\n"].concat();
         reply.clear();
         if out.write_all(&line).is_err()
@@ -90,7 +114,7 @@ fn writer(addr: SocketAddr, client: usize, start: u64, acks: &AtomicU64) -> (Vec
         acked.push(i);
         acks.fetch_add(1, Ordering::Relaxed);
     }
-    unreachable!()
+    (acked, start + max)
 }
 
 #[test]
@@ -115,12 +139,14 @@ fn acked_writes_survive_server_sigkill() {
         let threads: Vec<_> = (0..clients)
             .map(|c| {
                 let (addr, acks, from) = (server.addr, Arc::clone(&acks), next[c]);
-                thread::spawn(move || writer(addr, c, from, &acks))
+                thread::spawn(move || writer(addr, c, from, u64::MAX - from, &acks))
             })
             .collect();
+        let deadline = Instant::now() + Duration::from_secs(60);
         while acks.load(Ordering::Relaxed) < kill_after
             && !threads.iter().all(thread::JoinHandle::is_finished)
         {
+            assert!(Instant::now() < deadline, "{ctx}: no progress for 60 s");
             thread::sleep(Duration::from_millis(1));
         }
         drop(server);
@@ -158,16 +184,39 @@ fn crash_mid_batch_keeps_acked() {
             let (addr, barrier, acks) = (server.addr, Arc::clone(&barrier), Arc::clone(&acks));
             thread::spawn(move || {
                 barrier.wait();
-                writer(addr, c, 0, &acks).0
+                // capped, so a server that never batches fails below instead of running forever
+                writer(addr, c, 0, 1_000, &acks)
             })
         })
         .collect();
-    let acked: Vec<Vec<u64>> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-    assert_eq!(server.child.wait().unwrap().signal(), Some(6));
+    let written: Vec<(Vec<u64>, u64)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server never reached a batch of two or more writes"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.signal(), Some(6));
     let store = Store::open(&dir).unwrap();
-    for (c, mine) in acked.iter().enumerate() {
+    let mut unacked = 0;
+    for (c, (mine, end)) in written.iter().enumerate() {
         for &i in mine {
             assert_eq!(store.get(&key(c, i)), Some(&stress_value(i)[..]));
         }
+        let extra = (0..*end)
+            .filter(|i| !mine.contains(i) && store.get(&key(c, *i)).is_some())
+            .count();
+        assert!(extra <= 1, "client {c} has {extra} unacknowledged keys");
+        unacked += extra;
     }
+    // the aborted batch held two or more writes that reached the file but were never answered
+    assert!(
+        unacked >= 2,
+        "{unacked} unacknowledged keys: the aborted batch's clients were told OK"
+    );
 }

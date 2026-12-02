@@ -10,11 +10,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::Duration;
 
-fn tmp(name: &str) -> PathBuf {
+/// A temporary folder, removed when dropped (declare it before the server that uses it).
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for Dir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+fn tmp(name: &str) -> Dir {
     let dir = std::env::temp_dir().join(format!("kvlog-serve-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    dir
+    Dir(dir)
 }
 
 fn kvlog(dir: &Path, args: &[&str], crash_at: Option<&str>) -> Command {
@@ -68,6 +85,8 @@ struct Conn {
 
 fn connect(addr: SocketAddr) -> Conn {
     let out = TcpStream::connect(addr).unwrap();
+    // a server that stops answering fails the test instead of hanging it
+    out.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     Conn {
         input: BufReader::new(out.try_clone().unwrap()),
         out,
@@ -133,7 +152,8 @@ fn concurrent_sets(server: &Server, clients: usize, per: usize) -> u64 {
 
 #[test]
 fn protocol_round_trip() {
-    let server = start(&tmp("proto"), &[], None);
+    let dir = tmp("proto");
+    let server = start(&dir, &[], None);
     let mut c = connect(server.addr);
     assert_eq!(c.send("SET city Vienna"), "OK");
     assert_eq!(c.send("GET city"), "VALUE Vienna");
@@ -157,7 +177,8 @@ fn writes_survive_restart() {
 
 #[test]
 fn non_utf8_round_trip() {
-    let server = start(&tmp("bytes"), &[], None);
+    let dir = tmp("bytes");
+    let server = start(&dir, &[], None);
     let mut c = connect(server.addr);
     assert_eq!(c.raw(b"SET k\xff v\xfe"), b"OK\n");
     assert_eq!(c.raw(b"GET k\xff"), b"VALUE v\xfe\n");
@@ -165,7 +186,8 @@ fn non_utf8_round_trip() {
 
 #[test]
 fn two_commands_in_one_write() {
-    let server = start(&tmp("two"), &[], None);
+    let dir = tmp("two");
+    let server = start(&dir, &[], None);
     let mut c = connect(server.addr);
     c.out.write_all(b"SET a 1\nGET a\n").unwrap();
     assert_eq!(c.reply(), "OK");
@@ -174,7 +196,8 @@ fn two_commands_in_one_write() {
 
 #[test]
 fn overlong_line_closes() {
-    let server = start(&tmp("long"), &[], None);
+    let dir = tmp("long");
+    let server = start(&dir, &[], None);
     let mut c = connect(server.addr);
     c.out.write_all(&vec![b'a'; LINE_MAX + 1]).unwrap();
     assert_eq!(c.reply(), "ERR line too long");
@@ -204,7 +227,8 @@ fn second_serve_is_locked() {
 fn port_in_use_exits_1() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port().to_string();
-    let out = kvlog(&tmp("port"), &["serve", "--port", &port], None)
+    let dir = tmp("port");
+    let out = kvlog(&dir, &["serve", "--port", &port], None)
         .output()
         .unwrap();
     exits_1(&out, &format!("127.0.0.1:{port}"));
@@ -212,7 +236,8 @@ fn port_in_use_exits_1() {
 
 #[test]
 fn ok_only_after_sync() {
-    let mut server = start(&tmp("after-write"), &[], Some("after-write"));
+    let dir = tmp("after-write");
+    let mut server = start(&dir, &[], Some("after-write"));
     let reply = connect(server.addr).send("SET a 1");
     assert_ne!(reply, "OK");
     assert_eq!(server.child.wait().unwrap().signal(), Some(6));
@@ -220,20 +245,23 @@ fn ok_only_after_sync() {
 
 #[test]
 fn group_commit_batches() {
-    let server = start(&tmp("group"), &[], None);
+    let dir = tmp("group");
+    let server = start(&dir, &[], None);
     let n = concurrent_sets(&server, 16, 50);
     assert!(n < 800, "{n} syncs for 800 writes");
 }
 
 #[test]
 fn no_group_commit_syncs_each() {
-    let server = start(&tmp("nogroup"), &["--no-group-commit"], None);
+    let dir = tmp("nogroup");
+    let server = start(&dir, &["--no-group-commit"], None);
     assert_eq!(concurrent_sets(&server, 16, 50), 800);
 }
 
 #[test]
 fn client_gone_mid_write_does_not_stop_server() {
-    let server = start(&tmp("gone"), &[], None);
+    let dir = tmp("gone");
+    let server = start(&dir, &[], None);
     for _ in 0..20 {
         for i in 0..8 {
             let mut s = TcpStream::connect(server.addr).unwrap();
@@ -247,13 +275,10 @@ fn client_gone_mid_write_does_not_stop_server() {
 
 #[test]
 fn bench_prints_table() {
-    let out = kvlog(
-        &tmp("bench"),
-        &["bench", "--seconds", "0.3", "--repeats", "1"],
-        None,
-    )
-    .output()
-    .unwrap();
+    let dir = tmp("bench");
+    let out = kvlog(&dir, &["bench", "--seconds", "0.3", "--repeats", "1"], None)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
