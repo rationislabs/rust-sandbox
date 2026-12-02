@@ -57,6 +57,7 @@ pub struct Store {
     _lock: File,
     torn_bytes: u64,
     poisoned: bool,
+    syncs: u64,
 }
 
 /// `KVLOG_CRASH_AT=<name>` aborts the process at that point. Compiled only for tests.
@@ -96,6 +97,24 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
         path: path.to_owned(),
         source,
     }
+}
+
+fn check(key: &[u8], value: &[u8]) -> Result<(), Error> {
+    if key.len() > MAX_KEY {
+        return Err(Error::TooLarge {
+            what: "key",
+            len: key.len(),
+            max: MAX_KEY,
+        });
+    }
+    if value.len() > MAX_VALUE {
+        return Err(Error::TooLarge {
+            what: "value",
+            len: value.len(),
+            max: MAX_VALUE,
+        });
+    }
+    Ok(())
 }
 
 fn encoded_len(op: Op<'_>) -> u64 {
@@ -209,23 +228,25 @@ impl Store {
             _lock: lock,
             torn_bytes,
             poisoned: false,
+            syncs: 0,
         })
     }
 
-    /// Returns only after the record is on disk (`sync_data`); a failed write is cut back off.
-    fn append(&mut self, rec: &[u8]) -> Result<(), Error> {
+    /// Returns only after the records in `buf` are on disk (`sync_data`); a failed write is cut
+    /// back off.
+    fn append(&mut self, buf: &[u8], records: usize) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
         let path = self.dir.join("wal");
         if crash_at("half-record") {
-            let _ = self.wal.write_all(&rec[..rec.len() / 2]);
+            let _ = self.wal.write_all(&buf[..buf.len() / 2]);
             std::process::abort();
         }
         let written = fail_at("append-write")
-            .and_then(|()| self.wal.write_all(rec))
+            .and_then(|()| self.wal.write_all(buf))
             .and_then(|()| {
-                if crash_at("after-write") {
+                if crash_at("after-write") || (records > 1 && crash_at("after-batch-write")) {
                     std::process::abort();
                 }
                 self.wal.sync_data()
@@ -241,26 +262,14 @@ impl Store {
             }
             return Err(io_at(&path)(e));
         }
-        self.wal_len += rec.len() as u64;
+        self.wal_len += buf.len() as u64;
+        self.syncs += 1;
         Ok(())
     }
 
     pub fn set(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
-        if key.len() > MAX_KEY {
-            return Err(Error::TooLarge {
-                what: "key",
-                len: key.len(),
-                max: MAX_KEY,
-            });
-        }
-        if value.len() > MAX_VALUE {
-            return Err(Error::TooLarge {
-                what: "value",
-                len: value.len(),
-                max: MAX_VALUE,
-            });
-        }
-        self.append(&encode(Op::Set(key, value)))?;
+        check(key, value)?;
+        self.append(&encode(Op::Set(key, value)), 1)?;
         self.map.insert(key.to_vec(), value.to_vec());
         Ok(())
     }
@@ -274,9 +283,58 @@ impl Store {
         if !self.map.contains_key(key) {
             return Ok(false);
         }
-        self.append(&encode(Op::Remove(key)))?;
+        self.append(&encode(Op::Remove(key)), 1)?;
         self.map.remove(key);
         Ok(true)
+    }
+
+    /// Writes the batch with one sync, then applies it in order. One `bool` per op: a set is
+    /// always `true`; a remove is `true` if the key existed at its turn, else nothing is written
+    /// for it. An oversized set or a failed write rejects the whole batch and changes nothing.
+    pub fn apply(&mut self, ops: &[Op<'_>]) -> Result<Vec<bool>, Error> {
+        for op in ops {
+            if let Op::Set(k, v) = op {
+                check(k, v)?;
+            }
+        }
+        // presence of keys this batch has touched so far
+        let mut seen: BTreeMap<&[u8], bool> = BTreeMap::new();
+        let mut buf = Vec::new();
+        let mut done = Vec::with_capacity(ops.len());
+        let mut records = 0;
+        for &op in ops {
+            let (key, present) = match op {
+                Op::Set(k, _) => (k, true),
+                Op::Remove(k) => (k, false),
+            };
+            let applies = present || *seen.get(key).unwrap_or(&self.map.contains_key(key));
+            if applies {
+                buf.extend(encode(op));
+                records += 1;
+                seen.insert(key, present);
+            }
+            done.push(applies);
+        }
+        if records > 0 {
+            self.append(&buf, records)?;
+        }
+        for (&op, &applies) in ops.iter().zip(&done) {
+            match op {
+                Op::Set(k, v) => {
+                    self.map.insert(k.to_vec(), v.to_vec());
+                }
+                Op::Remove(k) if applies => {
+                    self.map.remove(k);
+                }
+                Op::Remove(_) => {}
+            }
+        }
+        Ok(done)
+    }
+
+    /// Successful syncs of appended records since the store opened.
+    pub fn syncs(&self) -> u64 {
+        self.syncs
     }
 
     /// Sorted by key.
@@ -513,5 +571,81 @@ mod tests {
         assert_eq!(len(d.join("wal")), 0);
         drop(s);
         assert_eq!(keys(&d), kv(&[("a", "1"), ("b", "2")]));
+    }
+
+    fn batch() -> Vec<Op<'static>> {
+        vec![
+            Op::Set(b"a", b"1"),
+            Op::Set(b"b", b"2"),
+            Op::Remove(b"a"),
+            Op::Remove(b"a"),
+            Op::Set(b"c", b"3"),
+            Op::Remove(b"zz"),
+        ]
+    }
+
+    #[test]
+    fn apply_matches_one_by_one() {
+        let dir = tmp("apply");
+        let mut store = Store::open(&dir).unwrap();
+        assert_eq!(
+            store.apply(&batch()).unwrap(),
+            [true, true, true, false, true, false]
+        );
+        assert_eq!(store.syncs(), 1);
+        drop(store);
+        let each_dir = tmp("apply-each");
+        let mut each = Store::open(&each_dir).unwrap();
+        for op in batch() {
+            match op {
+                Op::Set(key, value) => each.set(key, value).unwrap(),
+                Op::Remove(key) => {
+                    each.remove(key).unwrap();
+                }
+            }
+        }
+        drop(each);
+        assert_eq!(keys(&dir), kv(&[("b", "2"), ("c", "3")]));
+        assert_eq!(keys(&dir), keys(&each_dir));
+    }
+
+    #[test]
+    fn apply_failed_write_changes_nothing() {
+        let d = tmp("apply-fail");
+        let before = abc(&d);
+        let mut s = Store::open(&d).unwrap();
+        FAIL_AT.set("append-write");
+        assert!(
+            s.apply(&[Op::Set(b"d", b"4"), Op::Set(b"e", b"5")])
+                .is_err()
+        );
+        FAIL_AT.set("");
+        assert_eq!(s.syncs(), 0);
+        assert_eq!(s.get(b"d"), None);
+        assert_eq!(s.get(b"e"), None);
+        assert_eq!(fs::read(d.join("wal")).unwrap(), before);
+    }
+
+    #[test]
+    fn apply_over_limit_rejects_batch() {
+        let d = tmp("apply-limit");
+        let mut s = Store::open(&d).unwrap();
+        let big = vec![0; MAX_VALUE + 1];
+        assert!(matches!(
+            s.apply(&[Op::Set(b"a", b"1"), Op::Set(b"k", &big)]),
+            Err(Error::TooLarge { what: "value", .. })
+        ));
+        assert_eq!(s.get(b"a"), None);
+        assert_eq!(len(d.join("wal")), 0);
+    }
+
+    #[test]
+    fn apply_empty_writes_nothing() {
+        let d = tmp("apply-empty");
+        let mut s = Store::open(&d).unwrap();
+        assert_eq!(s.apply(&[]).unwrap(), Vec::<bool>::new());
+        assert_eq!(s.apply(&[Op::Remove(b"zz")]).unwrap(), [false]);
+        assert_eq!(s.syncs(), 0);
+        assert_eq!(len(d.join("wal")), 0);
     }
 }
