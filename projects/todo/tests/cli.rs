@@ -197,3 +197,28 @@ fn concurrent_adds_keep_every_task() {
     let list = stdout(&todo(&f, &["list"]));
     assert_eq!(list.lines().count(), 24, "{list}");
 }
+
+#[test]
+fn blank_text_or_tag_is_refused_and_nothing_is_saved() {
+    let f = tmp("blank").join("todo.json");
+    for args in [
+        &["add", ""][..],
+        &["add", "   "],
+        &["add", "Buy milk", "--tag", ""],
+        &["add", "Buy milk", "--tag", " "],
+    ] {
+        let out = todo(&f, args);
+        assert!(!out.status.success(), "{args:?} was accepted");
+        assert!(stderr(&out).contains("empty"), "{args:?}: {}", stderr(&out));
+    }
+    assert!(!f.exists(), "a refused add must not create the file");
+    let out = todo(&f, &["add", "  Buy milk  ", "--tag", " home "]);
+    assert!(out.status.success());
+    let list = stdout(&todo(&f, &["list"]));
+    assert!(list.contains("Buy milk") && list.contains("home"), "{list}");
+    let saved = fs::read_to_string(&f).unwrap();
+    assert!(
+        saved.contains("\"Buy milk\"") && saved.contains("\"home\""),
+        "text and tag are trimmed: {saved}"
+    );
+}

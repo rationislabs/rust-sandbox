@@ -86,6 +86,14 @@ fn run(cli: Cli) -> Result<()> {
     let mut file = model::load(&path)?;
     match cli.command {
         Command::Add { text, due, tags } => {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                bail!("task text is empty");
+            }
+            let tags: Vec<String> = tags.iter().map(|t| t.trim().to_string()).collect();
+            if tags.iter().any(String::is_empty) {
+                bail!("a tag is empty");
+            }
             let due = due.map(|d| parse_date(&d)).transpose()?;
             let id = file.add(text, due, tags)?;
             model::save(&path, &file)?;
