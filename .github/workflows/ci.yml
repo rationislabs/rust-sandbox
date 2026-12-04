@@ -1,7 +1,17 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
+  # Weekly on floating stable: a new release's clippy lints turn this red on
+  # their own, not on the next unrelated push.
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
